@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+ROLE_FILE="$STATE_DIR/camera-last-role"
+
+last_role="front"
+if [[ -f "$ROLE_FILE" ]]; then
+  read -r last_role <"$ROLE_FILE" || true
+fi
+
+case "$last_role" in
+  front)
+    next_role="rear"
+    ;;
+  rear)
+    next_role="front"
+    ;;
+  *)
+    next_role="rear"
+    ;;
+esac
+
+exec "$SCRIPT_DIR/camera-open" "$next_role"

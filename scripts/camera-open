@@ -6,7 +6,9 @@ CFG="${XDG_CONFIG_HOME:-$HOME/.config}/linx-camera.env"
 
 warn() {
   local msg="$1"
-  if command -v swaynag >/dev/null 2>&1 && [[ -n "${SWAYSOCK:-}" ]]; then
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "camera-open" "$msg" >/dev/null 2>&1 || true
+  elif command -v swaynag >/dev/null 2>&1 && [[ -n "${SWAYSOCK:-}" ]]; then
     swaynag -t warning -m "$msg" >/dev/null 2>&1 || true
   fi
   printf '%s\n' "$msg" >&2
@@ -30,6 +32,49 @@ if [[ -f "$CFG" ]]; then
 fi
 
 DEFAULT_ROLE="${DEFAULT_ROLE:-front}"
+REPLACE_PREVIEW="${REPLACE_PREVIEW:-1}"
+PREVIEW_SIZE="${PREVIEW_SIZE:-640x480}"
+PREVIEW_PIXEL_FORMAT="${PREVIEW_PIXEL_FORMAT:-yuyv422}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+LOG_FILE="$STATE_DIR/camera-open.log"
+ROLE_FILE="$STATE_DIR/camera-last-role"
+mkdir -p "$STATE_DIR"
+
+stop_existing_preview() {
+  if [[ "$REPLACE_PREVIEW" != "1" ]]; then
+    return
+  fi
+
+  if command -v pkill >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1; then
+    pkill -u "$UID" -x ffplay >/dev/null 2>&1 || true
+    pkill -u "$UID" -x ffmpeg >/dev/null 2>&1 || true
+    sleep 0.15
+
+    if pgrep -u "$UID" -x ffplay >/dev/null 2>&1; then
+      pkill -9 -u "$UID" -x ffplay >/dev/null 2>&1 || true
+    fi
+    if pgrep -u "$UID" -x ffmpeg >/dev/null 2>&1; then
+      pkill -9 -u "$UID" -x ffmpeg >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+set_input_with_retry() {
+  local dev="$1"
+  local input="$2"
+  local tries="${SET_INPUT_RETRIES:-12}"
+  local delay="${SET_INPUT_DELAY:-0.12}"
+  local i
+
+  for ((i = 1; i <= tries; i++)); do
+    if v4l2-ctl -d "$dev" --set-input="$input" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep "$delay"
+  done
+
+  return 1
+}
 
 collect_capture_nodes() {
   local nodes=()
@@ -56,6 +101,37 @@ build_label_map() {
       printf '%s|%s\n' "$label" "$dev"
     fi
   done < <(v4l2-ctl --list-devices 2>/dev/null || true)
+}
+
+pick_menu_choice() {
+  local prompt="$1"
+
+  if command -v fuzzel >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    fuzzel --dmenu --prompt "$prompt"
+    return
+  fi
+
+  if command -v wofi >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    wofi --dmenu --prompt "$prompt"
+    return
+  fi
+
+  if command -v rofi >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+    rofi -dmenu -p "$prompt"
+    return
+  fi
+
+  if command -v dmenu >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+    dmenu -p "$prompt"
+    return
+  fi
+
+  if command -v fzf >/dev/null 2>&1; then
+    fzf --prompt "$prompt"
+    return
+  fi
+
+  return 1
 }
 
 list_inputs() {
@@ -138,9 +214,9 @@ pick_interactive_device() {
     return 1
   fi
 
-  if command -v fuzzel >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    local choice
-    choice="$(printf '%s\n' "${entries[@]}" | fuzzel --dmenu --prompt "Camera > " || true)"
+  local choice
+  choice="$(printf '%s\n' "${entries[@]}" | pick_menu_choice "Camera > " || true)"
+  if [[ -n "$choice" ]]; then
     [[ -z "$choice" ]] && return 1
     printf '%s\n' "${choice##*|}"
     return 0
@@ -166,6 +242,28 @@ role_from_device_label() {
   done < <(build_label_map)
 
   printf '%s\n' "$role"
+}
+
+role_from_input_index() {
+  local dev="$1"
+  local input="$2"
+  local idx=""
+  local name=""
+  local lower=""
+
+  while IFS='|' read -r idx name; do
+    [[ "$idx" != "$input" ]] && continue
+    lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lower" =~ front|user|ovti2680:00|1-0036 ]]; then
+      printf 'front\n'
+      return
+    fi
+    if [[ "$lower" =~ rear|back|world|ovti2680:01|2-0036 ]]; then
+      printf 'rear\n'
+      return
+    fi
+    return
+  done < <(list_inputs "$dev")
 }
 
 pick_input_by_role() {
@@ -236,9 +334,9 @@ pick_input_interactive() {
     return 0
   fi
 
-  if command -v fuzzel >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    local choice
-    choice="$(printf '%s\n' "${entries[@]}" | fuzzel --dmenu --prompt "Input > " || true)"
+  local choice
+  choice="$(printf '%s\n' "${entries[@]}" | pick_menu_choice "Input > " || true)"
+  if [[ -n "$choice" ]]; then
     [[ -z "$choice" ]] && return 1
     printf '%s\n' "${choice%%|*}"
     return 0
@@ -247,15 +345,62 @@ pick_input_interactive() {
   printf '%s\n' "${entries[0]%%|*}"
 }
 
+fallback_input_for_role() {
+  local role="$1"
+  local dev="$2"
+  local bad_input="$3"
+  local entries=()
+  mapfile -t entries < <(list_inputs "$dev")
+
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    return
+  fi
+
+  local entry idx name lower
+  for entry in "${entries[@]}"; do
+    idx="${entry%%|*}"
+    name="${entry#*|}"
+    [[ "$idx" == "$bad_input" ]] && continue
+    lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+
+    if [[ "$role" == "front" && "$lower" =~ front|user|ovti2680:00|1-0036 ]]; then
+      printf '%s\n' "$idx"
+      return
+    fi
+
+    if [[ "$role" == "rear" && "$lower" =~ rear|back|world|ovti2680:01|2-0036 ]]; then
+      printf '%s\n' "$idx"
+      return
+    fi
+  done
+
+  for entry in "${entries[@]}"; do
+    idx="${entry%%|*}"
+    if [[ "$idx" != "$bad_input" ]]; then
+      printf '%s\n' "$idx"
+      return
+    fi
+  done
+}
+
 launch_camera() {
   local role="$1"
   local dev="$2"
   local input="${3:-}"
   local vf_args=()
+  local fmt_args=()
+
+  stop_existing_preview
 
   if [[ -n "$input" ]]; then
-    if ! v4l2-ctl -d "$dev" --set-input="$input" >/dev/null 2>&1; then
-      warn "Could not set input $input on $dev"
+    if ! set_input_with_retry "$dev" "$input"; then
+      local fallback_input=""
+      fallback_input="$(fallback_input_for_role "$role" "$dev" "$input")"
+      if [[ -n "$fallback_input" ]] && set_input_with_retry "$dev" "$fallback_input"; then
+        warn "Input $input unavailable on $dev; switched to input $fallback_input"
+      else
+        warn "Could not switch camera input right now; opening current stream"
+      fi
     fi
   fi
 
@@ -263,13 +408,29 @@ launch_camera() {
     vf_args=("-vf" "hflip")
   fi
 
-  exec ffplay -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -f v4l2 -framerate 30 "${vf_args[@]}" -i "$dev"
+  if [[ -n "$PREVIEW_SIZE" ]]; then
+    fmt_args+=("-video_size" "$PREVIEW_SIZE")
+  fi
+  if [[ -n "$PREVIEW_PIXEL_FORMAT" ]]; then
+    fmt_args+=("-pixel_format" "$PREVIEW_PIXEL_FORMAT")
+  fi
+
+  if [[ "$role" == "front" || "$role" == "rear" ]]; then
+    printf '%s\n' "$role" >"$ROLE_FILE"
+  fi
+
+  printf '%s role=%s dev=%s input=%s size=%s pixfmt=%s\n' "$(date '+%F %T')" "$role" "$dev" "${input:-auto}" "$PREVIEW_SIZE" "$PREVIEW_PIXEL_FORMAT" >>"$LOG_FILE"
+
+  if ! ffplay -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -f v4l2 -framerate 30 "${fmt_args[@]}" "${vf_args[@]}" -i "$dev" >>"$LOG_FILE" 2>&1; then
+    warn "Camera preview failed. See $LOG_FILE"
+    exit 1
+  fi
 }
 
 mapfile -t capture_nodes < <(collect_capture_nodes)
 
 if [[ ${#capture_nodes[@]} -eq 0 ]]; then
-  warn "No /dev/video capture devices found. Run: ~/.local/bin/camera-list"
+  warn "No /dev/video capture devices found. Run: camera-list"
   exit 2
 fi
 
@@ -310,8 +471,20 @@ case "$MODE" in
 esac
 
 if [[ -z "$device" || ! -e "$device" ]]; then
-  warn "Could not resolve a camera device. Run: ~/.local/bin/camera-list"
+  warn "Could not resolve a camera device. Run: camera-list"
   exit 1
+fi
+
+if [[ "$role" != "front" && "$role" != "rear" && -n "$input_idx" ]]; then
+  role="$(role_from_input_index "$device" "$input_idx")"
+fi
+
+if [[ "$role" != "front" && "$role" != "rear" ]]; then
+  role="$(role_from_device_label "$device")"
+fi
+
+if [[ "$role" != "front" && "$role" != "rear" ]]; then
+  role="$DEFAULT_ROLE"
 fi
 
 launch_camera "$role" "$device" "$input_idx"

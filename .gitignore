@@ -6,3 +6,4 @@ Module.symvers
 modules.order
 dkms/*.cmd
 *.swp
+.DS_Store
