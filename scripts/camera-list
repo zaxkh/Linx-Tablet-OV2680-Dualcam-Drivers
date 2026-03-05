@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v v4l2-ctl >/dev/null 2>&1; then
+  printf 'v4l2-ctl is missing. Install v4l-utils first.\n' >&2
+  exit 1
+fi
+
+guess_role() {
+  local text="$1"
+  local lower
+  lower="$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$lower" =~ back|rear|world|ovti2680:01|2-0036 ]]; then
+    printf 'rear\n'
+  elif [[ "$lower" =~ front|user|ovti2680:00|1-0036 ]]; then
+    printf 'front\n'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+printf '== V4L2 devices ==\n'
+v4l2-ctl --list-devices 2>/dev/null || true
+printf '\n'
+
+shopt -s nullglob
+for dev in /dev/video*; do
+  if ! v4l2-ctl -d "$dev" --all 2>/dev/null | grep -q "Video Capture"; then
+    continue
+  fi
+
+  card="$(v4l2-ctl -d "$dev" --all 2>/dev/null | sed -n 's/^[[:space:]]*Card type[[:space:]]*:[[:space:]]*//p' | head -n1)"
+  printf '%s\n' "-- $dev"
+  if [[ -n "$card" ]]; then
+    printf 'card: %s\n' "$card"
+  fi
+
+  have_inputs=0
+  idx=""
+  name=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*Input[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      idx="${BASH_REMATCH[1]}"
+      have_inputs=1
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*Name[[:space:]]*:[[:space:]]*(.+)$ ]]; then
+      name="${BASH_REMATCH[1]}"
+      if [[ -n "$idx" ]]; then
+        printf 'input %s: %s [%s]\n' "$idx" "$name" "$(guess_role "$name")"
+      fi
+      idx=""
+    fi
+  done < <(v4l2-ctl -d "$dev" --list-inputs 2>/dev/null || true)
+
+  if [[ $have_inputs -eq 0 ]]; then
+    printf 'input: (none reported)\n'
+  fi
+  printf '\n'
+done
+shopt -u nullglob

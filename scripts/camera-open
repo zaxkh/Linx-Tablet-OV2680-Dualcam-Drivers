@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="${1:-pick}"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/linx-camera.env"
+
+warn() {
+  local msg="$1"
+  if command -v swaynag >/dev/null 2>&1 && [[ -n "${SWAYSOCK:-}" ]]; then
+    swaynag -t warning -m "$msg" >/dev/null 2>&1 || true
+  fi
+  printf '%s\n' "$msg" >&2
+}
+
+require_cmd() {
+  local bin="$1"
+  local pkg_hint="$2"
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    warn "$bin is missing. Install $pkg_hint first."
+    exit 1
+  fi
+}
+
+require_cmd v4l2-ctl v4l-utils
+require_cmd ffplay ffmpeg
+
+if [[ -f "$CFG" ]]; then
+  # shellcheck disable=SC1090
+  source "$CFG"
+fi
+
+DEFAULT_ROLE="${DEFAULT_ROLE:-front}"
+
+collect_capture_nodes() {
+  local nodes=()
+  shopt -s nullglob
+  for dev in /dev/video*; do
+    if v4l2-ctl -d "$dev" --all 2>/dev/null | grep -q "Video Capture"; then
+      nodes+=("$dev")
+    fi
+  done
+  shopt -u nullglob
+  printf '%s\n' "${nodes[@]}"
+}
+
+build_label_map() {
+  local label=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[^[:space:]].*:$ ]]; then
+      label="${line%:}"
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]+/dev/video[0-9]+ ]]; then
+      local dev
+      dev="$(printf '%s\n' "$line" | awk '{$1=$1; print}')"
+      printf '%s|%s\n' "$label" "$dev"
+    fi
+  done < <(v4l2-ctl --list-devices 2>/dev/null || true)
+}
+
+list_inputs() {
+  local dev="$1"
+  local idx=""
+  local name=""
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*Input[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      idx="${BASH_REMATCH[1]}"
+      continue
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*Name[[:space:]]*:[[:space:]]*(.+)$ ]]; then
+      name="${BASH_REMATCH[1]}"
+      if [[ -n "$idx" ]]; then
+        printf '%s|%s\n' "$idx" "$name"
+      fi
+      idx=""
+    fi
+  done < <(v4l2-ctl -d "$dev" --list-inputs 2>/dev/null || true)
+}
+
+pick_by_role() {
+  local role="$1"
+  shift
+  local nodes=("$@")
+
+  if [[ "$role" == "front" && -n "${FRONT_DEVICE:-}" && -e "${FRONT_DEVICE}" ]]; then
+    printf '%s\n' "$FRONT_DEVICE"
+    return
+  fi
+
+  if [[ "$role" == "rear" && -n "${REAR_DEVICE:-}" && -e "${REAR_DEVICE}" ]]; then
+    printf '%s\n' "$REAR_DEVICE"
+    return
+  fi
+
+  local front=""
+  local rear=""
+  while IFS='|' read -r label dev; do
+    local lower
+    lower="$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "$front" && "$lower" =~ front|user|ovti2680:00 ]]; then
+      front="$dev"
+    fi
+    if [[ -z "$rear" && "$lower" =~ back|rear|world|ovti2680:01 ]]; then
+      rear="$dev"
+    fi
+  done < <(build_label_map)
+
+  if [[ "$role" == "front" && -n "$front" ]]; then
+    printf '%s\n' "$front"
+    return
+  fi
+  if [[ "$role" == "rear" && -n "$rear" ]]; then
+    printf '%s\n' "$rear"
+    return
+  fi
+
+  if [[ ${#nodes[@]} -eq 0 ]]; then
+    return
+  fi
+
+  if [[ "$role" == "rear" ]]; then
+    printf '%s\n' "${nodes[$((${#nodes[@]} - 1))]}"
+  else
+    printf '%s\n' "${nodes[0]}"
+  fi
+}
+
+pick_interactive_device() {
+  local entries=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && entries+=("$line")
+  done < <(build_label_map)
+
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    return 1
+  fi
+
+  if command -v fuzzel >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    local choice
+    choice="$(printf '%s\n' "${entries[@]}" | fuzzel --dmenu --prompt "Camera > " || true)"
+    [[ -z "$choice" ]] && return 1
+    printf '%s\n' "${choice##*|}"
+    return 0
+  fi
+
+  printf '%s\n' "${entries[0]##*|}"
+}
+
+role_from_device_label() {
+  local dev="$1"
+  local role=""
+
+  while IFS='|' read -r label mapped_dev; do
+    [[ "$mapped_dev" != "$dev" ]] && continue
+    local lower
+    lower="$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lower" =~ back|rear|world|ovti2680:01|2-0036 ]]; then
+      role="rear"
+    elif [[ "$lower" =~ front|user|ovti2680:00|1-0036 ]]; then
+      role="front"
+    fi
+    break
+  done < <(build_label_map)
+
+  printf '%s\n' "$role"
+}
+
+pick_input_by_role() {
+  local role="$1"
+  local dev="$2"
+
+  if [[ "$role" == "front" && -n "${FRONT_INPUT:-}" ]]; then
+    printf '%s\n' "$FRONT_INPUT"
+    return
+  fi
+
+  if [[ "$role" == "rear" && -n "${REAR_INPUT:-}" ]]; then
+    printf '%s\n' "$REAR_INPUT"
+    return
+  fi
+
+  local entries=()
+  mapfile -t entries < <(list_inputs "$dev")
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    return
+  fi
+
+  local front_idx=""
+  local rear_idx=""
+  local entry
+  for entry in "${entries[@]}"; do
+    local idx name lower
+    idx="${entry%%|*}"
+    name="${entry#*|}"
+    lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+
+    if [[ -z "$front_idx" && "$lower" =~ front|user|ovti2680:00|1-0036 ]]; then
+      front_idx="$idx"
+    fi
+    if [[ -z "$rear_idx" && "$lower" =~ rear|back|world|ovti2680:01|2-0036 ]]; then
+      rear_idx="$idx"
+    fi
+  done
+
+  if [[ "$role" == "front" && -n "$front_idx" ]]; then
+    printf '%s\n' "$front_idx"
+    return
+  fi
+
+  if [[ "$role" == "rear" && -n "$rear_idx" ]]; then
+    printf '%s\n' "$rear_idx"
+    return
+  fi
+
+  if [[ "$role" == "rear" ]]; then
+    printf '%s\n' "${entries[$((${#entries[@]} - 1))]%%|*}"
+  else
+    printf '%s\n' "${entries[0]%%|*}"
+  fi
+}
+
+pick_input_interactive() {
+  local dev="$1"
+  local entries=()
+  mapfile -t entries < <(list_inputs "$dev")
+
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    return 1
+  fi
+
+  if [[ ${#entries[@]} -eq 1 ]]; then
+    printf '%s\n' "${entries[0]%%|*}"
+    return 0
+  fi
+
+  if command -v fuzzel >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    local choice
+    choice="$(printf '%s\n' "${entries[@]}" | fuzzel --dmenu --prompt "Input > " || true)"
+    [[ -z "$choice" ]] && return 1
+    printf '%s\n' "${choice%%|*}"
+    return 0
+  fi
+
+  printf '%s\n' "${entries[0]%%|*}"
+}
+
+launch_camera() {
+  local role="$1"
+  local dev="$2"
+  local input="${3:-}"
+  local vf_args=()
+
+  if [[ -n "$input" ]]; then
+    if ! v4l2-ctl -d "$dev" --set-input="$input" >/dev/null 2>&1; then
+      warn "Could not set input $input on $dev"
+    fi
+  fi
+
+  if [[ "$role" == "front" ]]; then
+    vf_args=("-vf" "hflip")
+  fi
+
+  exec ffplay -hide_banner -loglevel warning -fflags nobuffer -flags low_delay -f v4l2 -framerate 30 "${vf_args[@]}" -i "$dev"
+}
+
+mapfile -t capture_nodes < <(collect_capture_nodes)
+
+if [[ ${#capture_nodes[@]} -eq 0 ]]; then
+  warn "No /dev/video capture devices found. Run: ~/.local/bin/camera-list"
+  exit 2
+fi
+
+device=""
+role="auto"
+input_idx=""
+
+case "$MODE" in
+  front)
+    role="front"
+    device="$(pick_by_role front "${capture_nodes[@]}")"
+    input_idx="$(pick_input_by_role front "$device")"
+    ;;
+  rear|back)
+    role="rear"
+    device="$(pick_by_role rear "${capture_nodes[@]}")"
+    input_idx="$(pick_input_by_role rear "$device")"
+    ;;
+  pick|auto)
+    role="auto"
+    device="$(pick_interactive_device || true)"
+    if [[ -z "$device" ]]; then
+      device="$(pick_by_role "$DEFAULT_ROLE" "${capture_nodes[@]}")"
+    fi
+    input_idx="$(pick_input_interactive "$device" || true)"
+    if [[ -z "$input_idx" ]]; then
+      role="$(role_from_device_label "$device")"
+      if [[ "$role" != "front" && "$role" != "rear" ]]; then
+        role="$DEFAULT_ROLE"
+      fi
+      input_idx="$(pick_input_by_role "$role" "$device")"
+    fi
+    ;;
+  *)
+    warn "Unknown mode: $MODE (use: front|rear|pick)"
+    exit 1
+    ;;
+esac
+
+if [[ -z "$device" || ! -e "$device" ]]; then
+  warn "Could not resolve a camera device. Run: ~/.local/bin/camera-list"
+  exit 1
+fi
+
+launch_camera "$role" "$device" "$input_idx"
