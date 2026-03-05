@@ -25,14 +25,21 @@ printf '\n'
 
 shopt -s nullglob
 for dev in /dev/video*; do
-  if ! v4l2-ctl -d "$dev" --all 2>/dev/null | grep -q "Video Capture"; then
+  all_out="$(v4l2-ctl -d "$dev" --all 2>&1 || true)"
+  if ! printf '%s\n' "$all_out" | grep -q "Video Capture" && ! printf '%s\n' "$all_out" | grep -q "Device or resource busy"; then
     continue
   fi
 
-  card="$(v4l2-ctl -d "$dev" --all 2>/dev/null | sed -n 's/^[[:space:]]*Card type[[:space:]]*:[[:space:]]*//p' | head -n1)"
+  card="$(printf '%s\n' "$all_out" | sed -n 's/^[[:space:]]*Card type[[:space:]]*:[[:space:]]*//p' | head -n1)"
   printf '%s\n' "-- $dev"
   if [[ -n "$card" ]]; then
     printf 'card: %s\n' "$card"
+  fi
+
+  inputs_out="$(v4l2-ctl -d "$dev" --list-inputs 2>&1 || true)"
+  if printf '%s\n' "$inputs_out" | grep -q "Device or resource busy"; then
+    printf 'input: (device busy)\n\n'
+    continue
   fi
 
   have_inputs=0
@@ -51,7 +58,7 @@ for dev in /dev/video*; do
       fi
       idx=""
     fi
-  done < <(v4l2-ctl -d "$dev" --list-inputs 2>/dev/null || true)
+  done < <(printf '%s\n' "$inputs_out")
 
   if [[ $have_inputs -eq 0 ]]; then
     printf 'input: (none reported)\n'
